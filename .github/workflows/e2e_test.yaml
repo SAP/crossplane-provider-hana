@@ -34,7 +34,8 @@ jobs:
       group: hana-shared-db-e2e
       queue: max
     environment:
-      name: pr-e2e-no-approval
+      # main runs unattended, any other ref needs approval (ensured by pr-e2e-no-approval only allowing main). On the PR workflow_call path github.ref_name is main, so the upstream approve job is the gate (no double prompt).
+      name: ${{ github.ref_name == 'main' && 'pr-e2e-no-approval' || 'pr-e2e-approval' }}
       deployment: false
     steps:
       - name: checkout repo
