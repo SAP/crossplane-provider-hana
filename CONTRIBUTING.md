@@ -46,7 +46,7 @@ The installed Renovate app can open PRs from its `renovate/*` branches in this r
 
 PRs that change only Markdown or MDX files skip E2E. For other changes, a provider developer reviews the code at the commit SHA shown in Actions, then approves `pr-e2e-approval`. E2E then runs with the HANA test binding from `pr-e2e-no-approval` for that commit. Provider developers may approve E2E for their own pull requests. A new push needs a new E2E approval.
 
-Manual E2E runs and the E2E tests started by the Release workflow use `pr-e2e-no-approval` on `main`.
+Provider developers can run E2E on `main` with [E2E Test](https://github.com/SAP/crossplane-provider-hana/actions/workflows/run-e2e.yaml). These runs and the E2E tests started by the Release workflow use `pr-e2e-no-approval` on `main`.
 
 A provider developer can merge once the branch is up to date, required checks pass and the required PR reviews are in. The latest reviewable push needs approval from someone other than the person who pushed it. Changes to files listed in [CODEOWNERS](.github/CODEOWNERS) also need review from a repository admin.
 

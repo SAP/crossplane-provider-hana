@@ -1,11 +1,10 @@
 name: e2e-Tests
 
 on:
-  workflow_dispatch:
   workflow_call:
     inputs:
       checkout-sha:
-        description: 'The commit to test: the approved PR head or the release commit'
+        description: 'The commit to test: the approved PR head or the dispatch commit of a trusted run'
         required: true
         type: string
       skip:
@@ -34,7 +33,6 @@ jobs:
       - name: Check out the E2E commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Empty on workflow_dispatch, which checks out the dispatch commit.
           ref: ${{ inputs.checkout-sha }}
           submodules: true
           persist-credentials: false
