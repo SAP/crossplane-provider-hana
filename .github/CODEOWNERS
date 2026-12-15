@@ -1,0 +1,9 @@
+/.github/CODEOWNERS    @SAP/crossplane-provider-hana-admin
+/.github/workflows/    @SAP/crossplane-provider-hana-admin
+/.github/actions/      @SAP/crossplane-provider-hana-admin
+/.gitmodules           @SAP/crossplane-provider-hana-admin
+/build                 @SAP/crossplane-provider-hana-admin
+/Makefile              @SAP/crossplane-provider-hana-admin
+/.goreleaser.yaml      @SAP/crossplane-provider-hana-admin
+/cluster/Dockerfile    @SAP/crossplane-provider-hana-admin
+/cluster/images/       @SAP/crossplane-provider-hana-admin
