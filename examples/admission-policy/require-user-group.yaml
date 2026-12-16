@@ -1,0 +1,52 @@
+# OPTIONAL ValidatingAdmissionPolicy that rejects `User` resources in the
+# `DEFAULT` user group.
+#
+# `User.spec.forProvider.usergroup` defaults to `DEFAULT`. The operator from
+# examples/bootstrap only holds OPERATOR on the `CROSSPLANE` user group (the
+# temporary OPERATOR on `DEFAULT` that deactivates DBADMIN is dropped again),
+# so a `User` in `DEFAULT` could not be created, altered or deleted. This
+# policy turns that late permission error into an immediate, readable one.
+#
+# Adjust the group name if you use another group. The two users below stay in
+# `DEFAULT` on purpose: the operator itself (the control plane must not alter
+# its own identity) and DBADMIN.
+#
+# Apply it AFTER the existing `User` resources have been moved to `CROSSPLANE`
+# and the operator is in use. Note that moving a user between groups forces a
+# password change at the next login (see docs/end-user-guides/authentication.mdx).
+#
+# Prerequisites: Kubernetes 1.30+ (ValidatingAdmissionPolicy is GA).
+#
+# Remove enforcement:  kubectl delete -f require-user-group.yaml
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: hana-require-user-group
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["admin.hana.sap.crossplane.io"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["users"]
+  matchConditions:
+    # Objects being deleted are skipped: finalizer removal is an UPDATE, and
+    # matching it would leave non-compliant users stuck in Terminating.
+    - name: exclude-terminating
+      expression: "!has(object.metadata.deletionTimestamp)"
+    - name: exclude-operator-and-dbadmin
+      expression: "!(object.spec.forProvider.username in ['CROSSPLANE_OPERATOR', 'DBADMIN'])"
+  validations:
+    - expression: "has(object.spec.forProvider.usergroup) && object.spec.forProvider.usergroup != 'DEFAULT'"
+      message: "Set spec.forProvider.usergroup to the user group the operator manages (for example CROSSPLANE). The group DEFAULT is not managed by the operator."
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: hana-require-user-group-binding
+spec:
+  policyName: hana-require-user-group
+  validationActions: [Deny]

@@ -1,0 +1,45 @@
+# OPTIONAL ValidatingAdmissionPolicy that only allows ProviderConfigs using
+# certificate (X509) or JWT authentication, so nobody can point a ProviderConfig
+# back at a stored password such as DBADMIN's.
+#
+# It restricts the authentication METHOD only. Which identity is used is still
+# controlled by who may create ProviderConfigs and by RBAC.
+#
+# Apply it AFTER you have migrated to the `operator` ProviderConfig, and keep
+# the break-glass `bootstrap` ProviderConfig out of reach (delete the policy
+# binding, or scope it, when you need the password path again).
+#
+# Prerequisites: Kubernetes 1.30+ (ValidatingAdmissionPolicy is GA); a provider
+# version with X509/JWT sources.
+#
+# Remove enforcement:  kubectl delete -f enforce-cert-or-jwt-only.yaml
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: hana-enforce-cert-or-jwt-only
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["hana.sap.crossplane.io"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["providerconfigs"]
+  matchConditions:
+    # Objects being deleted are skipped: finalizer removal is an UPDATE, and
+    # matching it would leave non-compliant ProviderConfigs stuck in Terminating.
+    - name: exclude-terminating
+      expression: "!has(object.metadata.deletionTimestamp)"
+  validations:
+    - expression: "object.spec.credentials.source in ['X509', 'JWT']"
+      message: "Only the 'X509' and 'JWT' credential sources are allowed. Password-based ProviderConfigs are blocked by policy."
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: hana-enforce-cert-or-jwt-only-binding
+spec:
+  policyName: hana-enforce-cert-or-jwt-only
+  validationActions: [Deny]
