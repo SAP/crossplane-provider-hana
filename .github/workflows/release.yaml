@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   run-pre-checks:
-    uses: SAP/crossplane-shared-workflows/.github/workflows/check-all-pre-checks.lib.yaml@778d188663309267963d664d70621993e3deb32a # main
+    uses: SAP/crossplane-shared-workflows/.github/workflows/check-all-pre-checks.lib.yaml@b0261458f0533a3acb331780bb49a41e8aab3ddf # main
     permissions:
       contents: read
 
@@ -24,6 +24,9 @@ jobs:
     uses: ./.github/workflows/e2e_test.yaml
     with:
       checkout-sha: ${{ github.sha }}
+    # Environment secrets reach a reusable workflow only if the caller passes them.
+    secrets:
+      HANA_BINDINGS: ${{ secrets.HANA_BINDINGS }}
     needs:
     - run-pre-checks
     permissions:
@@ -36,7 +39,7 @@ jobs:
     permissions:
       contents: write
       packages: write
-    uses: SAP/crossplane-shared-workflows/.github/workflows/release-build-publish.lib.yaml@778d188663309267963d664d70621993e3deb32a # main
+    uses: SAP/crossplane-shared-workflows/.github/workflows/release-build-publish.lib.yaml@b0261458f0533a3acb331780bb49a41e8aab3ddf # main
     with:
       version: ${{ github.event.inputs.nextVersion }}
       release_type: release

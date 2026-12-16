@@ -12,6 +12,10 @@ on:
         default: false
         required: false
         type: boolean
+    # Callers must pass it by name; the value comes from this job's environment.
+    secrets:
+      HANA_BINDINGS:
+        required: true
 
 permissions:
   contents: read
