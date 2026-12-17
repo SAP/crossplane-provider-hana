@@ -6,6 +6,7 @@ package role
 
 import (
 	"context"
+	"slices"
 
 	xpv2 "github.com/crossplane/crossplane/apis/v2/core/v2"
 	corev1 "k8s.io/api/core/v1"
@@ -254,7 +255,11 @@ func (c *external) Create(ctx context.Context, mg resource.Managed) (managed.Ext
 
 	// Record grant intent so partial success is tracked even if creation fails later.
 	if len(parameters.Privileges) > 0 {
-		cr.Status.ManagedPrivileges = append(cr.Status.ManagedPrivileges, parameters.Privileges...)
+		for _, p := range parameters.Privileges {
+			if !slices.Contains(cr.Status.ManagedPrivileges, p) {
+				cr.Status.ManagedPrivileges = append(cr.Status.ManagedPrivileges, p)
+			}
+		}
 		// Critical annotation updates in crossplane-runtime reload persisted status.
 		if err := c.kube.Status().Update(ctx, cr); err != nil {
 			return managed.ExternalCreation{}, fmt.Errorf(errCreateRole, err)
