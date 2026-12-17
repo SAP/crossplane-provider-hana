@@ -25,7 +25,9 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 const (
@@ -456,10 +458,26 @@ func TestCreateTracksPrivilegeGrantIntent(t *testing.T) {
 			cr := &v1alpha1.Role{Spec: v1alpha1.RoleSpec{ForProvider: v1alpha1.RoleParameters{
 				RoleName: testRoleName, Privileges: []string{createAnyPrivilege}, PrivilegeManagementPolicy: laxPolicy,
 			}}}
+			cr.Name = testRoleName
+			scheme := runtime.NewScheme()
+			if err := v1alpha1.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(cr).WithObjects(cr).Build()
+			if err := kube.Get(context.Background(), client.ObjectKeyFromObject(cr), cr); err != nil {
+				t.Fatal(err)
+			}
 			database := []string{createAnyPrivilege, sparqlUpdatePrivilege}
 			var revoked []string
-			e := external{log: &MockLogger{}, client: mockClient{
-				MockCreate: func(context.Context, *v1alpha1.RoleParameters) error {
+			e := external{kube: kube, log: &MockLogger{}, client: mockClient{
+				MockCreate: func(ctx context.Context, _ *v1alpha1.RoleParameters) error {
+					stored := &v1alpha1.Role{}
+					if err := kube.Get(ctx, client.ObjectKeyFromObject(cr), stored); err != nil {
+						t.Fatal(err)
+					}
+					if diff := cmp.Diff([]string{createAnyPrivilege}, stored.Status.ManagedPrivileges); diff != "" {
+						t.Fatalf("persisted intent before HANA grant (-want +got): %s", diff)
+					}
 					if fail {
 						return errors.New("role grant failed after privilege grant")
 					}
@@ -476,6 +494,10 @@ func TestCreateTracksPrivilegeGrantIntent(t *testing.T) {
 			_, err := e.Create(context.Background(), cr)
 			if (err != nil) != fail {
 				t.Fatalf("unexpected Create error: %v", err)
+			}
+			// Simulate runtime reloading status during its annotation update.
+			if err := kube.Get(context.Background(), client.ObjectKeyFromObject(cr), cr); err != nil {
+				t.Fatal(err)
 			}
 			cr = cr.DeepCopy()
 			cr.Spec.ForProvider.Privileges = nil

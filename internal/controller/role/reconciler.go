@@ -253,7 +253,13 @@ func (c *external) Create(ctx context.Context, mg resource.Managed) (managed.Ext
 		"noGrantToCreator", parameters.NoGrantToCreator)
 
 	// Record grant intent so partial success is tracked even if creation fails later.
-	cr.Status.ManagedPrivileges = append(cr.Status.ManagedPrivileges, parameters.Privileges...)
+	if len(parameters.Privileges) > 0 {
+		cr.Status.ManagedPrivileges = append(cr.Status.ManagedPrivileges, parameters.Privileges...)
+		// Critical annotation updates in crossplane-runtime reload persisted status.
+		if err := c.kube.Status().Update(ctx, cr); err != nil {
+			return managed.ExternalCreation{}, fmt.Errorf(errCreateRole, err)
+		}
+	}
 	err := c.client.Create(ctx, parameters)
 
 	if err != nil {
