@@ -811,7 +811,7 @@ func TestUpdate(t *testing.T) {
 		},
 	}
 
-	e := external{client: mc, log: &MockLogger{}}
+	e := external{client: mc, log: &MockLogger{}, kube: &test.MockClient{MockStatusUpdate: test.NewMockSubResourceUpdateFn(nil)}}
 	if _, err := e.Update(context.Background(), cr); err != nil {
 		t.Fatalf("Update(...) unexpected error: %v", err)
 	}
@@ -961,7 +961,7 @@ func TestLaxPrivilegeOwnershipLifecycle(t *testing.T) {
 	database := []string{sparqlUpdatePrivilege}
 	var grants, revokes []string
 	failRevoke := false
-	e := external{log: &MockLogger{}, client: mockClient{
+	e := external{kube: &test.MockClient{MockStatusUpdate: test.NewMockSubResourceUpdateFn(nil)}, log: &MockLogger{}, client: mockClient{
 		MockRead: func(context.Context, *v1alpha1.RoleParameters) (*v1alpha1.RoleObservation, error) {
 			return &v1alpha1.RoleObservation{RoleName: testRoleName, Privileges: append([]string(nil), database...)}, nil
 		},

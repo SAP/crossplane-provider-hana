@@ -254,16 +254,8 @@ func (c *external) Create(ctx context.Context, mg resource.Managed) (managed.Ext
 		"noGrantToCreator", parameters.NoGrantToCreator)
 
 	// Record grant intent so partial success is tracked even if creation fails later.
-	if len(parameters.Privileges) > 0 {
-		for _, p := range parameters.Privileges {
-			if !slices.Contains(cr.Status.ManagedPrivileges, p) {
-				cr.Status.ManagedPrivileges = append(cr.Status.ManagedPrivileges, p)
-			}
-		}
-		// Critical annotation updates in crossplane-runtime reload persisted status.
-		if err := c.kube.Status().Update(ctx, cr); err != nil {
-			return managed.ExternalCreation{}, fmt.Errorf(errCreateRole, err)
-		}
+	if err := c.persistGrantIntent(ctx, cr, parameters.Privileges); err != nil {
+		return managed.ExternalCreation{}, fmt.Errorf(errCreateRole, err)
 	}
 	err := c.client.Create(ctx, parameters)
 
@@ -322,7 +314,9 @@ func (c *external) Update(ctx context.Context, mg resource.Managed) (managed.Ext
 	if err := c.applyArrayUpdate(cr, "privileges", parameters.Privileges, observedPrivileges,
 		func(toAdd, toRemove []string) error {
 			// Observe drops entries that were not granted and retains successful partial grants.
-			cr.Status.ManagedPrivileges = append(cr.Status.ManagedPrivileges, toAdd...)
+			if err := c.persistGrantIntent(ctx, cr, toAdd); err != nil {
+				return err
+			}
 			return c.client.UpdatePrivileges(ctx, parameters, toAdd, toRemove)
 		}); err != nil {
 		return managed.ExternalUpdate{}, err
@@ -357,6 +351,20 @@ func (c *external) Update(ctx context.Context, mg resource.Managed) (managed.Ext
 
 	c.log.Info("Successfully updated role resource", "name", cr.Name, "roleName", parameters.RoleName)
 	return managed.ExternalUpdate{}, nil
+}
+
+// persistGrantIntent saves ownership before HANA grants, so later status conflicts
+// and annotation reloads cannot lose successful or partially successful grants.
+func (c *external) persistGrantIntent(ctx context.Context, cr *v1alpha1.Role, privileges []string) error {
+	if len(privileges) == 0 {
+		return nil
+	}
+	for _, p := range privileges {
+		if !slices.Contains(cr.Status.ManagedPrivileges, p) {
+			cr.Status.ManagedPrivileges = append(cr.Status.ManagedPrivileges, p)
+		}
+	}
+	return c.kube.Status().Update(ctx, cr)
 }
 
 func (c *external) Delete(ctx context.Context, mg resource.Managed) (managed.ExternalDelete, error) {

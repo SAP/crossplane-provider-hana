@@ -75,11 +75,12 @@ To grant or revoke, patch the `Role` resource by updating the corresponding list
 Set `spec.forProvider.privilegeManagementPolicy` to `lax` when another system also grants
 privileges to the same role. The default, `strict`, revokes any privilege absent from the spec.
 
-In lax mode, the provider records privilege grant attempts in `status.managedPrivileges`
-and confirms them against HANA during observation. This retains ownership if the spec changes
-before the next observation, including after partial grant failures. Removing a tracked privilege
-from the spec revokes it. Privileges
-never listed in the spec are preserved. A privilege already present in HANA becomes managed
+In lax mode, the provider persists privilege grant attempts in `status.managedPrivileges`
+before granting them in HANA. If that status write fails, grants are retried on a later
+reconciliation. This preserves ownership when the spec changes during a grant, including
+after partial grant failures. Observation clears tracking entries absent from HANA. Removing
+a tracked privilege from the spec revokes it. Privileges never listed in the spec are preserved.
+A privilege already present in HANA becomes managed
 when it is listed in the spec, regardless of which system originally granted it.
 
 Existing resources start tracking on their first reconciliation with this provider version.

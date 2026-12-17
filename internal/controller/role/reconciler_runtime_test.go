@@ -36,7 +36,10 @@ type fakeHANA struct {
 	// failAfterGrant creates the role and grants privileges, then fails.
 	failAfterGrant error
 	// onGrant runs while HANA grants privileges (Create or Update).
-	onGrant func()
+	onGrant     func()
+	updateCalls int
+	// failAfterUpdate applies an Update grant/revoke, then fails.
+	failAfterUpdate error
 }
 
 func (h *fakeHANA) grant(toAdd, toRemove []string) {
@@ -76,13 +79,14 @@ func (h *fakeHANA) client() mockClient {
 		},
 		MockUpdatePrivileges: func(_ context.Context, _ *v1alpha1.RoleParameters, toAdd, toRemove []string) error {
 			h.mu.Lock()
+			h.updateCalls++
 			h.grant(toAdd, toRemove)
-			hook := h.onGrant
+			hook, failErr := h.onGrant, h.failAfterUpdate
 			h.mu.Unlock()
 			if hook != nil {
 				hook()
 			}
-			return nil
+			return failErr
 		},
 	}
 }
@@ -243,6 +247,100 @@ func TestRuntimeCreateStatusPersistFailureSkipsHANA(t *testing.T) {
 			h.reconcile(2)
 			if h.hana.createCalls != 1 {
 				t.Fatalf("HANA create calls after recovery: want 1, got %d", h.hana.createCalls)
+			}
+			if got := h.get().Status.ManagedPrivileges; !slices.Equal(got, []string{createAnyPrivilege}) {
+				t.Fatalf("managed privileges after recovery: %v", got)
+			}
+		})
+	}
+}
+
+// TestRuntimeUpdatePersistsGrantIntent covers grants issued by Update on an
+// existing role. The runtime's post-Update status write conflicts when spec is
+// edited during the grant, so ownership must already be persisted beforehand.
+func TestRuntimeUpdatePersistsGrantIntent(t *testing.T) {
+	cases := map[string]struct {
+		failAfterUpdate error
+		concurrentEdit  bool
+	}{
+		"UpdateGrantSucceeds":              {},
+		"PartialFailureAfterGrant":         {failAfterUpdate: errors.New("revoke failed")},
+		"ConcurrentSpecRemovalDuringGrant": {concurrentEdit: true},
+		"ConcurrentRemovalAndPartialFail":  {failAfterUpdate: errors.New("revoke failed"), concurrentEdit: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := newRuntimeHarness(t, []string{createAnyPrivilege}, interceptor.Funcs{})
+			// Existing role with an externally granted privilege that lax policy must keep.
+			h.hana.exists = true
+			h.hana.privileges = []string{sparqlUpdatePrivilege}
+			h.hana.failAfterUpdate = tc.failAfterUpdate
+			if tc.concurrentEdit {
+				h.hana.onGrant = func() {
+					h.hana.onGrant = nil
+					// User removes the privilege while HANA is granting it.
+					h.setSpecPrivileges(nil)
+				}
+			}
+			h.reconcile(1)
+			if h.hana.updateCalls != 1 {
+				t.Fatalf("HANA update calls: want 1, got %d", h.hana.updateCalls)
+			}
+			if got := h.hanaPrivileges(); !slices.Contains(got, createAnyPrivilege) {
+				t.Fatalf("privilege was not granted: %v", got)
+			}
+			if got := h.get().Status.ManagedPrivileges; !slices.Equal(got, []string{createAnyPrivilege}) {
+				t.Fatalf("grant intent not persisted after Update: %v", got)
+			}
+			h.hana.failAfterUpdate = nil
+			if !tc.concurrentEdit {
+				h.setSpecPrivileges(nil)
+			}
+			h.reconcile(3)
+			if got := h.hanaPrivileges(); !slices.Equal(got, []string{sparqlUpdatePrivilege}) {
+				t.Fatalf("HANA privileges after spec removal: want only external grant, got %v", got)
+			}
+			if got := h.get().Status.ManagedPrivileges; slices.Contains(got, createAnyPrivilege) {
+				t.Fatalf("revoked privilege still tracked: %v", got)
+			}
+		})
+	}
+}
+
+// Failed pre-grant status persistence in Update prevents HANA grants; the next
+// reconcile retries and records a single ownership entry.
+func TestRuntimeUpdateStatusPersistFailureSkipsHANA(t *testing.T) {
+	cases := map[string]error{
+		"Conflict":      kerrors.NewConflict(schema.GroupResource{Resource: "roles"}, testRoleName, errors.New("stale")),
+		"InternalError": kerrors.NewInternalError(errors.New("etcd unavailable")),
+	}
+	for name, statusErr := range cases {
+		t.Run(name, func(t *testing.T) {
+			failNext := true
+			var h *runtimeHarness
+			h = newRuntimeHarness(t, []string{createAnyPrivilege}, interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					cr, ok := obj.(*v1alpha1.Role)
+					// Fail only the provider's pre-grant intent write.
+					if failNext && ok && h.hana.updateCalls == 0 && len(cr.Status.ManagedPrivileges) > 0 {
+						failNext = false
+						return statusErr
+					}
+					return c.SubResource(sub).Update(ctx, obj, opts...)
+				},
+			})
+			h.hana.exists = true
+			h.hana.privileges = []string{sparqlUpdatePrivilege}
+			h.reconcile(1)
+			if h.hana.updateCalls != 0 || slices.Contains(h.hanaPrivileges(), createAnyPrivilege) {
+				t.Fatalf("HANA was touched despite status persistence failure: calls=%d privileges=%v", h.hana.updateCalls, h.hanaPrivileges())
+			}
+			h.reconcile(2)
+			if h.hana.updateCalls != 1 {
+				t.Fatalf("HANA update calls after recovery: want 1, got %d", h.hana.updateCalls)
+			}
+			if got := h.hanaPrivileges(); !slices.Equal(got, []string{sparqlUpdatePrivilege, createAnyPrivilege}) {
+				t.Fatalf("HANA privileges after recovery: %v", got)
 			}
 			if got := h.get().Status.ManagedPrivileges; !slices.Equal(got, []string{createAnyPrivilege}) {
 				t.Fatalf("managed privileges after recovery: %v", got)
