@@ -29,8 +29,10 @@ import (
 )
 
 const (
-	testRoleName       = "DEMO_ROLE"
-	createAnyPrivilege = "CREATE ANY"
+	testRoleName          = "DEMO_ROLE"
+	createAnyPrivilege    = "CREATE ANY"
+	sparqlUpdatePrivilege = "SPARQL UPDATE"
+	laxPolicy             = "lax"
 )
 
 // MockLogger is a mock implementation of logging.Logger
@@ -448,6 +450,49 @@ func TestObserve(t *testing.T) {
 	}
 }
 
+func TestCreateTracksPrivilegeGrantIntent(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fail=%t", fail), func(t *testing.T) {
+			cr := &v1alpha1.Role{Spec: v1alpha1.RoleSpec{ForProvider: v1alpha1.RoleParameters{
+				RoleName: testRoleName, Privileges: []string{createAnyPrivilege}, PrivilegeManagementPolicy: laxPolicy,
+			}}}
+			database := []string{createAnyPrivilege, sparqlUpdatePrivilege}
+			var revoked []string
+			e := external{log: &MockLogger{}, client: mockClient{
+				MockCreate: func(context.Context, *v1alpha1.RoleParameters) error {
+					if fail {
+						return errors.New("role grant failed after privilege grant")
+					}
+					return nil
+				},
+				MockRead: func(context.Context, *v1alpha1.RoleParameters) (*v1alpha1.RoleObservation, error) {
+					return &v1alpha1.RoleObservation{RoleName: testRoleName, Privileges: database}, nil
+				},
+				MockUpdatePrivileges: func(_ context.Context, _ *v1alpha1.RoleParameters, _, toRevoke []string) error {
+					revoked = toRevoke
+					return nil
+				},
+			}}
+			_, err := e.Create(context.Background(), cr)
+			if (err != nil) != fail {
+				t.Fatalf("unexpected Create error: %v", err)
+			}
+			cr = cr.DeepCopy()
+			cr.Spec.ForProvider.Privileges = nil
+			obs, err := e.Observe(context.Background(), cr)
+			if err != nil || obs.ResourceUpToDate {
+				t.Fatalf("removed grant was not detected: observation=%v, error=%v", obs, err)
+			}
+			if _, err := e.Update(context.Background(), cr); err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff([]string{createAnyPrivilege}, revoked); diff != "" {
+				t.Fatalf("revoked privileges (-want +got): %s", diff)
+			}
+		})
+	}
+}
+
 func TestCreate(t *testing.T) {
 	errBoom := errors.New("boom")
 
@@ -769,9 +814,43 @@ func TestUpdate(t *testing.T) {
 	}
 }
 
-// TestObserveLaxPolicy verifies that Observe returns ResourceUpToDate:true when the
-// role has externally-granted privileges that are not in the spec, under lax policy.
+// TestObservePrivilegePolicySwitch verifies status and ownership across policy changes.
+func TestObservePrivilegePolicySwitch(t *testing.T) {
+	database := []string{createAnyPrivilege, sparqlUpdatePrivilege}
+	cr := &v1alpha1.Role{Spec: v1alpha1.RoleSpec{ForProvider: v1alpha1.RoleParameters{
+		RoleName: testRoleName, Privileges: []string{createAnyPrivilege},
+	}}}
+	e := external{log: &MockLogger{}, client: mockClient{
+		MockRead: func(context.Context, *v1alpha1.RoleParameters) (*v1alpha1.RoleObservation, error) {
+			return &v1alpha1.RoleObservation{RoleName: testRoleName, Privileges: database}, nil
+		},
+	}}
+	for _, policy := range []string{"", "strict", laxPolicy, "strict"} {
+		cr = cr.DeepCopy()
+		cr.Spec.ForProvider.PrivilegeManagementPolicy = policy
+		obs, err := e.Observe(context.Background(), cr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := database
+		if policy == laxPolicy {
+			want = []string{createAnyPrivilege}
+		}
+		if diff := cmp.Diff(want, cr.Status.AtProvider.Privileges); diff != "" {
+			t.Fatalf("policy %q status (-want +got): %s", policy, diff)
+		}
+		if obs.ResourceUpToDate != (policy == laxPolicy) {
+			t.Fatalf("policy %q: unexpected drift result", policy)
+		}
+		if diff := cmp.Diff([]string{createAnyPrivilege}, cr.Status.ManagedPrivileges); diff != "" {
+			t.Fatalf("policy %q ownership (-want +got): %s", policy, diff)
+		}
+	}
+}
+
+// TestObserveLaxPolicy verifies that external grants cause neither drift nor status growth.
 func TestObserveLaxPolicy(t *testing.T) {
+	database := []string{createAnyPrivilege, sparqlUpdatePrivilege}
 	// DB has SPARQL UPDATE (external) + CREATE ANY (in spec).
 	// Under lax, SPARQL UPDATE is filtered → observed == spec → upToDate.
 	cr := &v1alpha1.Role{
@@ -779,7 +858,7 @@ func TestObserveLaxPolicy(t *testing.T) {
 			ForProvider: v1alpha1.RoleParameters{
 				RoleName:                  testRoleName,
 				Privileges:                []string{createAnyPrivilege},
-				PrivilegeManagementPolicy: "lax",
+				PrivilegeManagementPolicy: laxPolicy,
 			},
 		},
 	}
@@ -788,7 +867,7 @@ func TestObserveLaxPolicy(t *testing.T) {
 		MockRead: func(_ context.Context, _ *v1alpha1.RoleParameters) (*v1alpha1.RoleObservation, error) {
 			return &v1alpha1.RoleObservation{
 				RoleName:   testRoleName,
-				Privileges: []string{createAnyPrivilege, "SPARQL UPDATE"},
+				Privileges: database,
 			}, nil
 		},
 	}
@@ -804,6 +883,9 @@ func TestObserveLaxPolicy(t *testing.T) {
 	if !obs.ResourceUpToDate {
 		t.Error("Observe(...) ResourceUpToDate: want true under lax policy with only external extra privileges, got false")
 	}
+	if diff := cmp.Diff([]string{createAnyPrivilege}, cr.Status.AtProvider.Privileges); diff != "" {
+		t.Fatalf("managed observation (-want +got): %s", diff)
+	}
 }
 
 // TestUpdateLaxPolicyNoRevoke verifies that Update never revokes externally-granted
@@ -817,13 +899,13 @@ func TestUpdateLaxPolicyNoRevoke(t *testing.T) {
 			ForProvider: v1alpha1.RoleParameters{
 				RoleName:                  testRoleName,
 				Privileges:                []string{createAnyPrivilege},
-				PrivilegeManagementPolicy: "lax",
+				PrivilegeManagementPolicy: laxPolicy,
 			},
 		},
 	}
 	cr.Status.AtProvider = v1alpha1.RoleObservation{
 		RoleName:   testRoleName,
-		Privileges: []string{createAnyPrivilege, "SPARQL UPDATE"},
+		Privileges: []string{createAnyPrivilege, sparqlUpdatePrivilege},
 	}
 
 	var gotGrant, gotRevoke []string
@@ -852,9 +934,9 @@ func TestUpdateLaxPolicyNoRevoke(t *testing.T) {
 // Exercise persisted ownership across reconciliations, including a failed revoke.
 func TestLaxPrivilegeOwnershipLifecycle(t *testing.T) {
 	cr := &v1alpha1.Role{Spec: v1alpha1.RoleSpec{ForProvider: v1alpha1.RoleParameters{
-		RoleName: testRoleName, Privileges: []string{createAnyPrivilege}, PrivilegeManagementPolicy: "lax",
+		RoleName: testRoleName, Privileges: []string{createAnyPrivilege}, PrivilegeManagementPolicy: laxPolicy,
 	}}}
-	database := []string{"SPARQL UPDATE"}
+	database := []string{sparqlUpdatePrivilege}
 	var grants, revokes []string
 	failRevoke := false
 	e := external{log: &MockLogger{}, client: mockClient{
@@ -866,9 +948,7 @@ func TestLaxPrivilegeOwnershipLifecycle(t *testing.T) {
 			if failRevoke {
 				return errors.New("revoke failed")
 			}
-			for _, p := range grant {
-				database = append(database, p)
-			}
+			database = append(database, grant...)
 			for _, p := range revoke {
 				for i, observed := range database {
 					if p == observed {
@@ -892,8 +972,8 @@ func TestLaxPrivilegeOwnershipLifecycle(t *testing.T) {
 		if diff := cmp.Diff(wantManaged, cr.Status.ManagedPrivileges, cmpopts.EquateEmpty()); diff != "" {
 			t.Fatalf("managed privileges (-want +got): %s", diff)
 		}
-		if diff := cmp.Diff(database, cr.Status.AtProvider.Privileges); diff != "" {
-			t.Fatalf("full catalog snapshot lost: %s", diff)
+		if diff := cmp.Diff(wantManaged, cr.Status.AtProvider.Privileges, cmpopts.EquateEmpty()); diff != "" {
+			t.Fatalf("managed observation (-want +got): %s", diff)
 		}
 	}
 	observe(false, nil)
@@ -906,7 +986,9 @@ func TestLaxPrivilegeOwnershipLifecycle(t *testing.T) {
 	if len(revokes) != 0 {
 		t.Fatalf("external privilege revoked: %v", revokes)
 	}
-	observe(true, []string{createAnyPrivilege})
+	if diff := cmp.Diff([]string{createAnyPrivilege}, cr.Status.ManagedPrivileges); diff != "" {
+		t.Fatalf("grant ownership before Observe (-want +got): %s", diff)
+	}
 	// Ownership must survive a status deepcopy, as it does across API round trips.
 	cr = cr.DeepCopy()
 	cr.Spec.ForProvider.Privileges = nil
@@ -927,7 +1009,7 @@ func TestLaxPrivilegeOwnershipLifecycle(t *testing.T) {
 		t.Fatalf("revokes: %s", diff)
 	}
 	observe(true, nil)
-	if diff := cmp.Diff([]string{"SPARQL UPDATE"}, database); diff != "" {
+	if diff := cmp.Diff([]string{sparqlUpdatePrivilege}, database); diff != "" {
 		t.Fatalf("external privilege was not preserved: %s", diff)
 	}
 }

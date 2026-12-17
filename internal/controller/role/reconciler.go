@@ -172,13 +172,6 @@ func (c *external) Observe(ctx context.Context, mg resource.Managed) (managed.Ex
 		return managed.ExternalObservation{ResourceExists: false}, nil
 	}
 
-	cr.Status.AtProvider.RoleName = observed.RoleName
-	cr.Status.AtProvider.Schema = observed.Schema
-	cr.Status.AtProvider.Privileges = observed.Privileges
-	cr.Status.AtProvider.Roles = observed.Roles
-	cr.Status.AtProvider.LdapGroups = observed.LdapGroups
-	cr.Status.AtProvider.Rolegroup = observed.Rolegroup
-
 	// A role name mistakenly placed under spec.forProvider.privileges can never
 	// reconcile: it is granted via GRANT ROLE and read back from GRANTED_ROLES,
 	// so it never appears in the observed privileges and the controller re-grants
@@ -201,9 +194,10 @@ func (c *external) Observe(ctx context.Context, mg resource.Managed) (managed.Ex
 	if err != nil {
 		return managed.ExternalObservation{}, fmt.Errorf(errSelectRole, err)
 	}
-	// Track ownership separately from the full catalog snapshot in atProvider.
+	// Retain ownership until managed privileges disappear from HANA.
 	cr.Status.ManagedPrivileges, _ = privilege.FilterRolePrivileges(observed.Privileges, parameters.Privileges, cr.Status.ManagedPrivileges, "lax")
 	observed.Privileges = filteredPrivileges
+	cr.Status.AtProvider = *observed
 
 	cr.SetConditions(xpv2.Available())
 
@@ -246,6 +240,9 @@ func (c *external) Create(ctx context.Context, mg resource.Managed) (managed.Ext
 	cr.SetConditions(xpv2.Creating())
 
 	parameters := buildDesiredParameters(cr)
+	if err := c.normalizeDesired(parameters); err != nil {
+		return managed.ExternalCreation{}, fmt.Errorf(errCreateRole, err)
+	}
 
 	c.log.Info("Creating role with parameters",
 		"roleName", parameters.RoleName,
@@ -255,6 +252,8 @@ func (c *external) Create(ctx context.Context, mg resource.Managed) (managed.Ext
 		"ldapGroups", parameters.LdapGroups,
 		"noGrantToCreator", parameters.NoGrantToCreator)
 
+	// Record grant intent so partial success is tracked even if creation fails later.
+	cr.Status.ManagedPrivileges = append(cr.Status.ManagedPrivileges, parameters.Privileges...)
 	err := c.client.Create(ctx, parameters)
 
 	if err != nil {
@@ -311,6 +310,8 @@ func (c *external) Update(ctx context.Context, mg resource.Managed) (managed.Ext
 
 	if err := c.applyArrayUpdate(cr, "privileges", parameters.Privileges, observedPrivileges,
 		func(toAdd, toRemove []string) error {
+			// Observe drops entries that were not granted and retains successful partial grants.
+			cr.Status.ManagedPrivileges = append(cr.Status.ManagedPrivileges, toAdd...)
 			return c.client.UpdatePrivileges(ctx, parameters, toAdd, toRemove)
 		}); err != nil {
 		return managed.ExternalUpdate{}, err
