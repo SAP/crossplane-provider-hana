@@ -52,13 +52,18 @@ kubectl apply -f examples/user/user.yaml
 
 ### Development Setup
 
-1. Clone the repository and initialize submodules:
+1. Fork the repository on GitHub. Clone your fork (replace `YOUR-GITHUB-LOGIN` with the owner of your fork and `my-change` with your branch name) and initialize submodules.
 
 ```bash
-git clone https://github.com/SAP/crossplane-provider-hana.git
+git clone https://github.com/YOUR-GITHUB-LOGIN/crossplane-provider-hana.git
 cd crossplane-provider-hana
+git remote add upstream https://github.com/SAP/crossplane-provider-hana.git
+git fetch upstream
+git switch -c my-change upstream/main
 make submodules
 ```
+
+Push your commits to your fork with `git push -u origin my-change`. See the [contribution guide](CONTRIBUTING.md) for pull requests, reviews and E2E approval.
 
 2. Build the provider:
 
@@ -94,7 +99,9 @@ The E2E tests are located in the `{project_root}/test/e2e` directory.
 
 E2E tests are based on the [k8s e2e-framework](https://github.com/kubernetes-sigs/e2e-framework).
 
-Before executing an E2E test, the `HANA_BINDINGS` env variable has to be set (see `test/e2e/secrets/secret.sample.env`).
+For local E2E tests, set `HANA_BINDINGS` to your test database binding. See the [sample environment file](test/e2e/secrets/secret.sample.env) for its format.
+
+For E2E in CI, see [Pull request checks and reviews](CONTRIBUTING.md#pull-request-checks-and-reviews).
 
 To run E2E tests via make rule
 

@@ -1,0 +1,12 @@
+# Admin review for files that control CI credentials, builds and publishing.
+# Named users, not @SAP/crossplane-provider-hana-admin: code owners need Write, and the admin
+# team has admin-ondemand only. Keep in sync with that team's members.
+/.github/CODEOWNERS  @dwlou @mpechkurov @n-losse @SatabdiG
+/.github/workflows/  @dwlou @mpechkurov @n-losse @SatabdiG
+/.github/actions/    @dwlou @mpechkurov @n-losse @SatabdiG
+/.gitmodules         @dwlou @mpechkurov @n-losse @SatabdiG
+/build               @dwlou @mpechkurov @n-losse @SatabdiG
+/Makefile            @dwlou @mpechkurov @n-losse @SatabdiG
+/.goreleaser.yaml    @dwlou @mpechkurov @n-losse @SatabdiG
+/cluster/Dockerfile  @dwlou @mpechkurov @n-losse @SatabdiG
+/cluster/images/     @dwlou @mpechkurov @n-losse @SatabdiG
