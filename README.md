@@ -101,7 +101,7 @@ E2E tests are based on the [k8s e2e-framework](https://github.com/kubernetes-sig
 
 For local E2E tests, set `HANA_BINDINGS` to your test database binding. See the [sample environment file](test/e2e/secrets/secret.sample.env) for its format.
 
-For E2E in CI, see [Pull request checks and reviews](CONTRIBUTING.md#pull-request-checks-and-reviews).
+For E2E in CI, see [Differences in this repository](CONTRIBUTING.md#differences-in-this-repository).
 
 To run E2E tests via make rule
 
