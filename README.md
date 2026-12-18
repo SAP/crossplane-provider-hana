@@ -101,7 +101,7 @@ E2E tests are based on the [k8s e2e-framework](https://github.com/kubernetes-sig
 
 For local E2E tests, set `HANA_BINDINGS` to your test database binding. See the [sample environment file](test/e2e/secrets/secret.sample.env) for its format.
 
-For E2E in CI, see [Pull request checks and reviews](CONTRIBUTING.md#pull-request-checks-and-reviews).
+For E2E in CI, see [Differences in this repository](CONTRIBUTING.md#differences-in-this-repository).
 
 To run E2E tests via make rule
 
@@ -116,6 +116,8 @@ This project is open to feature requests/suggestions, bug reports etc. via [GitH
 Join the conversation on Slack: [**#crossplane-provider-sap**](https://crossplane.slack.com/archives/C07UZ3UJY7Q)
 
 ## Contributing
+
+Making your first contribution? Read the [Contribution Guidelines](https://sap.github.io/crossplane-provider-docs/docs/contribution/contribution-guidelines).
 
 For more information about how to contribute, the project structure, as well as additional contribution information, see our [Contribution Guidelines](CONTRIBUTING.md).
 
