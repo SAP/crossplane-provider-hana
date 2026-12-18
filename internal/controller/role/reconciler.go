@@ -6,6 +6,7 @@ package role
 
 import (
 	"context"
+	"slices"
 
 	xpv2 "github.com/crossplane/crossplane/apis/v2/core/v2"
 	corev1 "k8s.io/api/core/v1"
@@ -175,13 +176,6 @@ func (c *external) Observe(ctx context.Context, mg resource.Managed) (managed.Ex
 		return managed.ExternalObservation{ResourceExists: false}, nil
 	}
 
-	cr.Status.AtProvider.RoleName = observed.RoleName
-	cr.Status.AtProvider.Schema = observed.Schema
-	cr.Status.AtProvider.Privileges = observed.Privileges
-	cr.Status.AtProvider.Roles = observed.Roles
-	cr.Status.AtProvider.LdapGroups = observed.LdapGroups
-	cr.Status.AtProvider.Rolegroup = observed.Rolegroup
-
 	// A role name mistakenly placed under spec.forProvider.privileges can never
 	// reconcile: it is granted via GRANT ROLE and read back from GRANTED_ROLES,
 	// so it never appears in the observed privileges and the controller re-grants
@@ -196,6 +190,18 @@ func (c *external) Observe(ctx context.Context, mg resource.Managed) (managed.Ex
 		return managed.ExternalObservation{}, fmt.Errorf(
 			"privileges contains role name(s) that must be moved to spec.forProvider.roles: %v", overlap)
 	}
+
+	// Under lax policy, retain current and previously managed privileges before
+	// computing upToDate. This prevents externally-granted privileges (e.g. schema
+	// grants from another system) from being seen as drift.
+	filteredPrivileges, err := privilege.FilterRolePrivileges(observed.Privileges, parameters.Privileges, cr.Status.ManagedPrivileges, cr.Spec.ForProvider.PrivilegeManagementPolicy)
+	if err != nil {
+		return managed.ExternalObservation{}, fmt.Errorf(errSelectRole, err)
+	}
+	// Retain ownership until managed privileges disappear from HANA.
+	cr.Status.ManagedPrivileges, _ = privilege.FilterRolePrivileges(observed.Privileges, parameters.Privileges, cr.Status.ManagedPrivileges, "lax")
+	observed.Privileges = filteredPrivileges
+	cr.Status.AtProvider = *observed
 
 	cr.SetConditions(xpv2.Available())
 
@@ -238,6 +244,9 @@ func (c *external) Create(ctx context.Context, mg resource.Managed) (managed.Ext
 	cr.SetConditions(xpv2.Creating())
 
 	parameters := buildDesiredParameters(cr)
+	if err := c.normalizeDesired(parameters); err != nil {
+		return managed.ExternalCreation{}, fmt.Errorf(errCreateRole, err)
+	}
 
 	c.log.Info("Creating role with parameters",
 		"roleName", parameters.RoleName,
@@ -247,6 +256,10 @@ func (c *external) Create(ctx context.Context, mg resource.Managed) (managed.Ext
 		"ldapGroups", parameters.LdapGroups,
 		"noGrantToCreator", parameters.NoGrantToCreator)
 
+	// Record grant intent so partial success is tracked even if creation fails later.
+	if err := c.persistGrantIntent(ctx, cr, parameters.Privileges); err != nil {
+		return managed.ExternalCreation{}, fmt.Errorf(errCreateRole, err)
+	}
 	err := c.client.Create(ctx, parameters)
 
 	if err != nil {
@@ -286,6 +299,14 @@ func (c *external) Update(ctx context.Context, mg resource.Managed) (managed.Ext
 	observedPrivileges := cr.Status.AtProvider.Privileges
 	observedRoles := cr.Status.AtProvider.Roles
 
+	// Under lax policy, retain previously managed privileges so removed spec
+	// entries are revoked while external grants stay outside the diff.
+	filteredPrivileges, err := privilege.FilterRolePrivileges(observedPrivileges, parameters.Privileges, cr.Status.ManagedPrivileges, cr.Spec.ForProvider.PrivilegeManagementPolicy)
+	if err != nil {
+		return managed.ExternalUpdate{}, fmt.Errorf(errUpdateRole, err)
+	}
+	observedPrivileges = filteredPrivileges
+
 	if err := c.applyArrayUpdate(cr, "LDAP groups", parameters.LdapGroups, observedLdapGroups,
 		func(toAdd, toRemove []string) error {
 			return c.client.UpdateLdapGroups(ctx, parameters, toAdd, toRemove)
@@ -295,6 +316,10 @@ func (c *external) Update(ctx context.Context, mg resource.Managed) (managed.Ext
 
 	if err := c.applyArrayUpdate(cr, "privileges", parameters.Privileges, observedPrivileges,
 		func(toAdd, toRemove []string) error {
+			// Observe drops entries that were not granted and retains successful partial grants.
+			if err := c.persistGrantIntent(ctx, cr, toAdd); err != nil {
+				return err
+			}
 			return c.client.UpdatePrivileges(ctx, parameters, toAdd, toRemove)
 		}); err != nil {
 		return managed.ExternalUpdate{}, err
@@ -329,6 +354,20 @@ func (c *external) Update(ctx context.Context, mg resource.Managed) (managed.Ext
 
 	c.log.Info("Successfully updated role resource", "name", cr.Name, "roleName", parameters.RoleName)
 	return managed.ExternalUpdate{}, nil
+}
+
+// persistGrantIntent saves ownership before HANA grants, so later status conflicts
+// and annotation reloads cannot lose successful or partially successful grants.
+func (c *external) persistGrantIntent(ctx context.Context, cr *v1alpha1.Role, privileges []string) error {
+	if len(privileges) == 0 {
+		return nil
+	}
+	for _, p := range privileges {
+		if !slices.Contains(cr.Status.ManagedPrivileges, p) {
+			cr.Status.ManagedPrivileges = append(cr.Status.ManagedPrivileges, p)
+		}
+	}
+	return c.kube.Status().Update(ctx, cr)
 }
 
 func (c *external) Delete(ctx context.Context, mg resource.Managed) (managed.ExternalDelete, error) {

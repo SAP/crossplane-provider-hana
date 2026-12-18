@@ -70,6 +70,28 @@ spec:
 Adding an item to a list has the effect of granting it; removing one has the effect of revoking it.
 To grant or revoke, patch the `Role` resource by updating the corresponding list.
 
+### Sharing privilege management
+
+Set `spec.forProvider.privilegeManagementPolicy` to `lax` when another system also grants
+privileges to the same role. The default, `strict`, revokes any privilege absent from the spec.
+
+In lax mode, the provider persists privilege grant attempts in `status.managedPrivileges`
+before granting them in HANA. If that status write fails, grants are retried on a later
+reconciliation. This preserves ownership when the spec changes during a grant, including
+after partial grant failures. Observation clears tracking entries absent from HANA. Removing
+a tracked privilege from the spec revokes it. Privileges never listed in the spec are preserved.
+A privilege already present in HANA becomes managed
+when it is listed in the spec, regardless of which system originally granted it.
+
+Existing resources start tracking on their first reconciliation with this provider version.
+Let that reconciliation complete before removing spec privileges; privileges removed before
+tracking begins cannot be distinguished from external grants. In lax mode,
+`status.atProvider.privileges` contains only current and previously managed privileges still
+present in HANA, keeping external grants out of Kubernetes status. Strict mode is the default
+and stores all observed privileges. Switching from lax to strict allows reconciliation to
+revoke privileges absent from the spec when updates are enabled. Role grants and LDAP groups
+retain strict reconciliation.
+
 :::danger Put role names under `roles`, not `privileges`
 
 HANA's `GRANT <name> TO <grantee>` statement is **syntactically identical** for a system

@@ -25,12 +25,16 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 const (
-	testRoleName       = "DEMO_ROLE"
-	createAnyPrivilege = "CREATE ANY"
+	testRoleName          = "DEMO_ROLE"
+	createAnyPrivilege    = "CREATE ANY"
+	sparqlUpdatePrivilege = "SPARQL UPDATE"
+	laxPolicy             = "lax"
 )
 
 // MockLogger is a mock implementation of logging.Logger
@@ -448,6 +452,69 @@ func TestObserve(t *testing.T) {
 	}
 }
 
+func TestCreateTracksPrivilegeGrantIntent(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fail=%t", fail), func(t *testing.T) {
+			cr := &v1alpha1.Role{Spec: v1alpha1.RoleSpec{ForProvider: v1alpha1.RoleParameters{
+				RoleName: testRoleName, Privileges: []string{createAnyPrivilege}, PrivilegeManagementPolicy: laxPolicy,
+			}}}
+			cr.Name = testRoleName
+			scheme := runtime.NewScheme()
+			if err := v1alpha1.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(cr).WithObjects(cr).Build()
+			if err := kube.Get(context.Background(), client.ObjectKeyFromObject(cr), cr); err != nil {
+				t.Fatal(err)
+			}
+			database := []string{createAnyPrivilege, sparqlUpdatePrivilege}
+			var revoked []string
+			e := external{kube: kube, log: &MockLogger{}, client: mockClient{
+				MockCreate: func(ctx context.Context, _ *v1alpha1.RoleParameters) error {
+					stored := &v1alpha1.Role{}
+					if err := kube.Get(ctx, client.ObjectKeyFromObject(cr), stored); err != nil {
+						t.Fatal(err)
+					}
+					if diff := cmp.Diff([]string{createAnyPrivilege}, stored.Status.ManagedPrivileges); diff != "" {
+						t.Fatalf("persisted intent before HANA grant (-want +got): %s", diff)
+					}
+					if fail {
+						return errors.New("role grant failed after privilege grant")
+					}
+					return nil
+				},
+				MockRead: func(context.Context, *v1alpha1.RoleParameters) (*v1alpha1.RoleObservation, error) {
+					return &v1alpha1.RoleObservation{RoleName: testRoleName, Privileges: database}, nil
+				},
+				MockUpdatePrivileges: func(_ context.Context, _ *v1alpha1.RoleParameters, _, toRevoke []string) error {
+					revoked = toRevoke
+					return nil
+				},
+			}}
+			_, err := e.Create(context.Background(), cr)
+			if (err != nil) != fail {
+				t.Fatalf("unexpected Create error: %v", err)
+			}
+			// Simulate runtime reloading status during its annotation update.
+			if err := kube.Get(context.Background(), client.ObjectKeyFromObject(cr), cr); err != nil {
+				t.Fatal(err)
+			}
+			cr = cr.DeepCopy()
+			cr.Spec.ForProvider.Privileges = nil
+			obs, err := e.Observe(context.Background(), cr)
+			if err != nil || obs.ResourceUpToDate {
+				t.Fatalf("removed grant was not detected: observation=%v, error=%v", obs, err)
+			}
+			if _, err := e.Update(context.Background(), cr); err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff([]string{createAnyPrivilege}, revoked); diff != "" {
+				t.Fatalf("revoked privileges (-want +got): %s", diff)
+			}
+		})
+	}
+}
+
 func TestCreate(t *testing.T) {
 	errBoom := errors.New("boom")
 
@@ -744,7 +811,7 @@ func TestUpdate(t *testing.T) {
 		},
 	}
 
-	e := external{client: mc, log: &MockLogger{}}
+	e := external{client: mc, log: &MockLogger{}, kube: &test.MockClient{MockStatusUpdate: test.NewMockSubResourceUpdateFn(nil)}}
 	if _, err := e.Update(context.Background(), cr); err != nil {
 		t.Fatalf("Update(...) unexpected error: %v", err)
 	}
@@ -766,5 +833,205 @@ func TestUpdate(t *testing.T) {
 	// observed state until the next Observe re-reads the DB.
 	if diff := cmp.Diff(observed, cr.Status.AtProvider); diff != "" {
 		t.Errorf("Update(...) must not mutate status.atProvider from spec: -want, +got:\n%s", diff)
+	}
+}
+
+// TestObservePrivilegePolicySwitch verifies status and ownership across policy changes.
+func TestObservePrivilegePolicySwitch(t *testing.T) {
+	database := []string{createAnyPrivilege, sparqlUpdatePrivilege}
+	cr := &v1alpha1.Role{Spec: v1alpha1.RoleSpec{ForProvider: v1alpha1.RoleParameters{
+		RoleName: testRoleName, Privileges: []string{createAnyPrivilege},
+	}}}
+	e := external{log: &MockLogger{}, client: mockClient{
+		MockRead: func(context.Context, *v1alpha1.RoleParameters) (*v1alpha1.RoleObservation, error) {
+			return &v1alpha1.RoleObservation{RoleName: testRoleName, Privileges: database}, nil
+		},
+	}}
+	for _, policy := range []string{"", "strict", laxPolicy, "strict"} {
+		cr = cr.DeepCopy()
+		cr.Spec.ForProvider.PrivilegeManagementPolicy = policy
+		obs, err := e.Observe(context.Background(), cr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := database
+		if policy == laxPolicy {
+			want = []string{createAnyPrivilege}
+		}
+		if diff := cmp.Diff(want, cr.Status.AtProvider.Privileges); diff != "" {
+			t.Fatalf("policy %q status (-want +got): %s", policy, diff)
+		}
+		if obs.ResourceUpToDate != (policy == laxPolicy) {
+			t.Fatalf("policy %q: unexpected drift result", policy)
+		}
+		if diff := cmp.Diff([]string{createAnyPrivilege}, cr.Status.ManagedPrivileges); diff != "" {
+			t.Fatalf("policy %q ownership (-want +got): %s", policy, diff)
+		}
+	}
+}
+
+// TestObserveLaxPolicy verifies that external grants cause neither drift nor status growth.
+func TestObserveLaxPolicy(t *testing.T) {
+	database := []string{createAnyPrivilege, sparqlUpdatePrivilege}
+	// DB has SPARQL UPDATE (external) + CREATE ANY (in spec).
+	// Under lax, SPARQL UPDATE is filtered → observed == spec → upToDate.
+	cr := &v1alpha1.Role{
+		Spec: v1alpha1.RoleSpec{
+			ForProvider: v1alpha1.RoleParameters{
+				RoleName:                  testRoleName,
+				Privileges:                []string{createAnyPrivilege},
+				PrivilegeManagementPolicy: laxPolicy,
+			},
+		},
+	}
+
+	mc := mockClient{
+		MockRead: func(_ context.Context, _ *v1alpha1.RoleParameters) (*v1alpha1.RoleObservation, error) {
+			return &v1alpha1.RoleObservation{
+				RoleName:   testRoleName,
+				Privileges: database,
+			}, nil
+		},
+	}
+
+	e := external{client: mc, log: &MockLogger{}}
+	obs, err := e.Observe(context.Background(), cr)
+	if err != nil {
+		t.Fatalf("Observe(...) unexpected error: %v", err)
+	}
+	if !obs.ResourceExists {
+		t.Error("Observe(...) ResourceExists: want true, got false")
+	}
+	if !obs.ResourceUpToDate {
+		t.Error("Observe(...) ResourceUpToDate: want true under lax policy with only external extra privileges, got false")
+	}
+	if diff := cmp.Diff([]string{createAnyPrivilege}, cr.Status.AtProvider.Privileges); diff != "" {
+		t.Fatalf("managed observation (-want +got): %s", diff)
+	}
+}
+
+// TestUpdateLaxPolicyNoRevoke verifies that Update never revokes externally-granted
+// privileges (privileges in status.atProvider but not in the spec) under lax policy.
+func TestUpdateLaxPolicyNoRevoke(t *testing.T) {
+	// status.atProvider reflects DB state: spec privilege + external privilege.
+	// Under lax policy, only the spec privilege should appear in toRevoke calc —
+	// so MockUpdatePrivileges must receive an empty revoke list.
+	cr := &v1alpha1.Role{
+		Spec: v1alpha1.RoleSpec{
+			ForProvider: v1alpha1.RoleParameters{
+				RoleName:                  testRoleName,
+				Privileges:                []string{createAnyPrivilege},
+				PrivilegeManagementPolicy: laxPolicy,
+			},
+		},
+	}
+	cr.Status.AtProvider = v1alpha1.RoleObservation{
+		RoleName:   testRoleName,
+		Privileges: []string{createAnyPrivilege, sparqlUpdatePrivilege},
+	}
+
+	var gotGrant, gotRevoke []string
+	mc := mockClient{
+		MockUpdatePrivileges: func(_ context.Context, _ *v1alpha1.RoleParameters, grant, revoke []string) error {
+			gotGrant, gotRevoke = grant, revoke
+			return nil
+		},
+	}
+
+	e := external{client: mc, log: &MockLogger{}}
+	if _, err := e.Update(context.Background(), cr); err != nil {
+		t.Fatalf("Update(...) unexpected error: %v", err)
+	}
+
+	// createAnyPrivilege is already observed → not in grant list.
+	// SPARQL UPDATE is external → must not appear in revoke list.
+	if len(gotGrant) != 0 {
+		t.Errorf("Update(...) privileges to grant: want [], got %v", gotGrant)
+	}
+	if len(gotRevoke) != 0 {
+		t.Errorf("Update(...) privileges to revoke: want [] (external privilege must not be revoked under lax), got %v", gotRevoke)
+	}
+}
+
+// Exercise persisted ownership across reconciliations, including a failed revoke.
+func TestLaxPrivilegeOwnershipLifecycle(t *testing.T) {
+	cr := &v1alpha1.Role{Spec: v1alpha1.RoleSpec{ForProvider: v1alpha1.RoleParameters{
+		RoleName: testRoleName, Privileges: []string{createAnyPrivilege}, PrivilegeManagementPolicy: laxPolicy,
+	}}}
+	database := []string{sparqlUpdatePrivilege}
+	var grants, revokes []string
+	failRevoke := false
+	e := external{kube: &test.MockClient{MockStatusUpdate: test.NewMockSubResourceUpdateFn(nil)}, log: &MockLogger{}, client: mockClient{
+		MockRead: func(context.Context, *v1alpha1.RoleParameters) (*v1alpha1.RoleObservation, error) {
+			return &v1alpha1.RoleObservation{RoleName: testRoleName, Privileges: append([]string(nil), database...)}, nil
+		},
+		MockUpdatePrivileges: func(_ context.Context, _ *v1alpha1.RoleParameters, grant, revoke []string) error {
+			grants, revokes = grant, revoke
+			if failRevoke {
+				return errors.New("revoke failed")
+			}
+			database = append(database, grant...)
+			for _, p := range revoke {
+				for i, observed := range database {
+					if p == observed {
+						database = append(database[:i], database[i+1:]...)
+						break
+					}
+				}
+			}
+			return nil
+		},
+	}}
+	observe := func(wantUpToDate bool, wantManaged []string) {
+		t.Helper()
+		obs, err := e.Observe(context.Background(), cr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if obs.ResourceUpToDate != wantUpToDate {
+			t.Fatalf("upToDate = %v, want %v", obs.ResourceUpToDate, wantUpToDate)
+		}
+		if diff := cmp.Diff(wantManaged, cr.Status.ManagedPrivileges, cmpopts.EquateEmpty()); diff != "" {
+			t.Fatalf("managed privileges (-want +got): %s", diff)
+		}
+		if diff := cmp.Diff(wantManaged, cr.Status.AtProvider.Privileges, cmpopts.EquateEmpty()); diff != "" {
+			t.Fatalf("managed observation (-want +got): %s", diff)
+		}
+	}
+	observe(false, nil)
+	if _, err := e.Update(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff([]string{createAnyPrivilege}, grants); diff != "" {
+		t.Fatalf("grants: %s", diff)
+	}
+	if len(revokes) != 0 {
+		t.Fatalf("external privilege revoked: %v", revokes)
+	}
+	if diff := cmp.Diff([]string{createAnyPrivilege}, cr.Status.ManagedPrivileges); diff != "" {
+		t.Fatalf("grant ownership before Observe (-want +got): %s", diff)
+	}
+	// Ownership must survive a status deepcopy, as it does across API round trips.
+	cr = cr.DeepCopy()
+	cr.Spec.ForProvider.Privileges = nil
+	observe(false, []string{createAnyPrivilege})
+	failRevoke = true
+	if _, err := e.Update(context.Background(), cr); err == nil {
+		t.Fatal("expected revoke failure")
+	}
+	observe(false, []string{createAnyPrivilege})
+	failRevoke = false
+	if _, err := e.Update(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	if len(grants) != 0 {
+		t.Fatalf("unexpected grants: %v", grants)
+	}
+	if diff := cmp.Diff([]string{createAnyPrivilege}, revokes); diff != "" {
+		t.Fatalf("revokes: %s", diff)
+	}
+	observe(true, nil)
+	if diff := cmp.Diff([]string{sparqlUpdatePrivilege}, database); diff != "" {
+		t.Fatalf("external privilege was not preserved: %s", diff)
 	}
 }
