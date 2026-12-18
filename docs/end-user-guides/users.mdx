@@ -40,6 +40,10 @@ spec:
 
 Make sure that the secret `my-orchestrated-user-secret` exists.
 
+:::note User group
+`spec.forProvider.usergroup` defaults to `DEFAULT`. If your provider connects as a least-privilege operator (see [Authentication and bootstrapping](/docs/crossplane-provider-hana/docs/end-user-guides/authentication)), set it to the group the operator manages, for example `usergroup: CROSSPLANE`. Creating, altering and deleting a user needs `OPERATOR` on its user group, and the operator does not hold it for `DEFAULT`.
+:::
+
 <details>
 <summary>Secret does not exist? Create it like this!</summary>
 ```yaml title="user-secret.yaml"

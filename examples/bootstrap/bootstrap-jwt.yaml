@@ -1,0 +1,235 @@
+# Bootstrap a fresh HANA instance from DBADMIN to a JWT operator identity,
+# using the projected ServiceAccount token of the provider pod.
+#
+# STATUS: the `operator` ProviderConfig at the bottom needs a provider version
+# with `source: JWT` support (see docs/contribution-notes/20261215-providerconfig-x509-jwt-auth.md).
+# Everything before it works with the current provider.
+#
+# Steps:
+#   1. Pin the provider's ServiceAccount name and project a token into the pod
+#      with the DeploymentRuntimeConfig below (the token `sub` embeds the name).
+#      If a platform installs the provider for you and reverts changes to its runtime
+#      config, install the Provider yourself and set spec.runtimeConfigRef.name to this config.
+#   2. Export the cluster's service-account signing public key (PEM) into the
+#      PublicKey below. NOTE: key material is a static import and a PublicKey is
+#      immutable. To rotate, create a second PublicKey, add it to the PSE's
+#      publicKeyRefs BEFORE the cluster signs with the new key, and remove the
+#      old one afterwards. HANA picks the key by the token's `kid` and falls back
+#      to the other keys in the PSE. Supported signature algorithms: RS256/384/512,
+#      ES256/384/512 (Kubernetes service-account tokens default to RS256).
+#   3. Apply this file. Apply the `operator` ProviderConfig once the User is Ready.
+#   4. Switch workload resources to `providerConfigRef: operator`.
+#   5. Set `managementPolicies: [Observe]` (or deletionPolicy: Orphan) on the
+#      resources that use `bootstrap`, then deactivate DBADMIN in HANA
+#      (ALTER USER DBADMIN DEACTIVATE USER NOW; needs OPERATOR on the DEFAULT user group).
+#
+---
+apiVersion: pkg.crossplane.io/v1beta1
+kind: DeploymentRuntimeConfig
+metadata:
+  name: hana-jwt
+spec:
+  serviceAccountTemplate:
+    metadata:
+      name: provider-hana # token sub: system:serviceaccount:crossplane-system:provider-hana
+  deploymentTemplate:
+    spec:
+      selector: {}
+      template:
+        spec:
+          containers:
+            - name: package-runtime
+              volumeMounts:
+                - name: hana-token
+                  mountPath: /var/run/secrets/hana
+                  readOnly: true
+          volumes:
+            - name: hana-token
+              projected:
+                sources:
+                  - serviceAccountToken:
+                      path: token
+                      audience: hana
+                      expirationSeconds: 3600
+---
+# Reference the runtime config from the Provider (spec.runtimeConfigRef.name: hana-jwt).
+apiVersion: hana.sap.crossplane.io/v1alpha1
+kind: ProviderConfig
+metadata:
+  name: bootstrap
+spec:
+  credentials:
+    source: Secret
+    connectionSecretRef:
+      name: hana-bootstrap-secret # DBADMIN: endpoint, port, username, password
+      namespace: crossplane-system
+---
+apiVersion: admin.hana.sap.crossplane.io/v1alpha1
+kind: PublicKey
+metadata:
+  name: cluster-sa-signing-key
+spec:
+  forProvider:
+    name: CLUSTER_SA_SIGNING_KEY
+    comment: "Cluster service-account signing key"
+    pem: |
+      -----BEGIN PUBLIC KEY-----
+      REPLACE_WITH_CLUSTER_SIGNING_PUBLIC_KEY
+      -----END PUBLIC KEY-----
+  providerConfigRef:
+    name: bootstrap
+---
+apiVersion: admin.hana.sap.crossplane.io/v1alpha1
+kind: JWTProvider
+metadata:
+  name: cluster-jwt
+spec:
+  forProvider:
+    name: CLUSTER_JWT
+    # Exactly the `iss` claim of the cluster's service-account tokens.
+    issuer: https://REPLACE_WITH_CLUSTER_ISSUER
+    externalIdentityClaim: sub
+    caseInsensitiveIdentity: false
+    # Only accept tokens minted for HANA (matches the projected token's audience).
+    claimFilters:
+      - claim: aud
+        value: hana
+    # Needed when several JWT providers share this issuer; the highest priority is checked first.
+    priority: 100
+  providerConfigRef:
+    name: bootstrap
+---
+apiVersion: admin.hana.sap.crossplane.io/v1alpha1
+kind: PersonalSecurityEnvironment
+metadata:
+  name: cluster-jwt-pse
+spec:
+  forProvider:
+    name: CLUSTER_JWT_PSE
+    purpose: JWT
+    jwtProviderRef:
+      providerRef:
+        name: cluster-jwt
+    publicKeyRefs:
+      - name: CLUSTER_SA_SIGNING_KEY
+  providerConfigRef:
+    name: bootstrap
+---
+# Dedicated user group for users the control plane manages. CREATE USER and
+# ALTER USER need OPERATOR on the user group, and DBADMIN lives in DEFAULT.
+# Granting the operator OPERATOR on DEFAULT would also let it (re)activate
+# DBADMIN, so manage workload users in this group instead
+# (User.spec.forProvider.usergroup: CROSSPLANE; the CRD default is DEFAULT).
+apiVersion: admin.hana.sap.crossplane.io/v1alpha1
+kind: Usergroup
+metadata:
+  name: crossplane
+spec:
+  forProvider:
+    usergroupName: CROSSPLANE
+    # Users that are moved into a group get a forced password change at the next login, which locks out password
+    # users. Keep this off so that Crossplane-managed users (passwords from Secrets) can move in (lower-case name).
+    parameters:
+      force_first_password_change: "false"
+  providerConfigRef:
+    name: bootstrap
+---
+apiVersion: admin.hana.sap.crossplane.io/v1alpha1
+kind: Role
+metadata:
+  name: crossplane-operator
+spec:
+  forProvider:
+    roleName: CROSSPLANE_OPERATOR_ROLE # a user and a role cannot share a name in HANA
+    # Privileges per statement, from the SAP HANA Cloud SQL Reference ("Permissions"):
+    #   CREATE USER / ALTER USER   OPERATOR on the user group (USERGROUP OPERATOR below);
+    #                              REFERENCES on the X.509/JWT provider for identity changes
+    #   CREATE JWT PROVIDER       CREATE JWT PROVIDER system privilege
+    #   CREATE PSE                 TRUST ADMIN (+ CERTIFICATE ADMIN for a managed PSE)
+    #   CREATE CERTIFICATE / PUBLIC KEY   CERTIFICATE ADMIN
+    #   CREATE AUDIT POLICY        AUDIT ADMIN
+    #   CREATE ROLE                ROLE ADMIN
+    #   CREATE SCHEMA              CREATE SCHEMA
+    #   CREATE USERGROUP           CREATE USERGROUP
+    # The operator can only re-grant what it holds WITH ADMIN OPTION / WITH GRANT OPTION:
+    # add the privileges your workloads need to delegate, with that suffix.
+    privileges:
+      - CREATE JWT PROVIDER
+      - TRUST ADMIN
+      - CERTIFICATE ADMIN
+      # Without CATALOG READ the operator sees only the privileges it holds itself and the schemas it owns, so it
+      # cannot adopt the objects that bootstrap created (it would try to grant privileges again or create a duplicate schema).
+      - CATALOG READ
+      - AUDIT ADMIN
+      - ROLE ADMIN
+      - CREATE SCHEMA
+      - CREATE USERGROUP
+      - USERGROUP OPERATOR ON USERGROUP CROSSPLANE
+      - REFERENCES ON JWT PROVIDER CLUSTER_JWT
+      # ALTER PSE (add/drop public key, e.g. key rotation) on a PSE with a purpose:
+      # REFERENCES and ALTER on the PSE + ALTER on the provider (verified: without ALTER on the PSE, ALTER PSE ... ADD PUBLIC KEY is rejected).
+      - REFERENCES ON PSE CLUSTER_JWT_PSE
+      - ALTER ON PSE CLUSTER_JWT_PSE
+      - ALTER ON JWT PROVIDER CLUSTER_JWT
+  providerConfigRef:
+    name: bootstrap
+---
+apiVersion: admin.hana.sap.crossplane.io/v1alpha1
+kind: User
+metadata:
+  name: crossplane-operator
+spec:
+  # lax: with the default strict policy the operator would try to revoke its own implicit privileges
+  # (CREATE ANY on its own schema, OPERATOR on every user group it creates), which HANA rejects.
+  privilegeManagementPolicy: lax
+  forProvider:
+    username: CROSSPLANE_OPERATOR
+    # Not restricted: a restricted user has no PUBLIC role, so it cannot read the SYS catalog views the
+    # provider queries while observing (verified: "insufficient privilege" on SYS.USERS, SYS.ROLES, ...).
+    restrictedUser: false
+    isPasswordLifetimeCheckEnabled: false
+    enableClientConnect: true
+    authentication:
+      jwtProviders:
+        - providerRef:
+            name: cluster-jwt
+          externalIdentity: system:serviceaccount:crossplane-system:provider-hana
+    roles:
+      - CROSSPLANE_OPERATOR_ROLE
+  providerConfigRef:
+    name: bootstrap
+---
+# SAP recommends auditing ALTER USER so nobody can quietly reactivate DBADMIN
+# (ALTER USER DBADMIN ACTIVATE USER NOW). Created with the bootstrap ProviderConfig
+# while DBADMIN is still active.
+apiVersion: admin.hana.sap.crossplane.io/v1alpha1
+kind: AuditPolicy
+metadata:
+  name: audit-alter-user
+spec:
+  forProvider:
+    policyName: AUDIT_ALTER_USER
+    auditActions:
+      - ALTER USER
+    auditStatus: ALL
+    auditLevel: CRITICAL
+    enabled: true
+  providerConfigRef:
+    name: bootstrap
+---
+# Requires a provider version with JWT support. Apply once the user above is Ready.
+apiVersion: hana.sap.crossplane.io/v1alpha1
+kind: ProviderConfig
+metadata:
+  name: operator
+spec:
+  credentials:
+    source: JWT
+    connectionSecretRef:
+      name: hana-connection # endpoint, port (+ optional ca.crt for on-premise HANA)
+      namespace: crossplane-system
+    jwt:
+      tokenConfig:
+        source: Filesystem
+        fs:
+          path: /var/run/secrets/hana/token

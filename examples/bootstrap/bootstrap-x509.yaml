@@ -1,0 +1,205 @@
+# Bootstrap a fresh HANA instance from DBADMIN to an X.509 operator identity.
+#
+# STATUS: the `operator` ProviderConfig at the bottom needs a provider version
+# with `source: X509` support (see docs/contribution-notes/20261215-providerconfig-x509-jwt-auth.md).
+# Everything before it works with the current provider.
+#
+# The operator privileges come from the SAP HANA Cloud SQL Reference. The
+# object-level grants made by DBADMIN still need a check on a live instance
+# (see the design note, "Live verification").
+#
+# Steps:
+#   1. Create the DBADMIN secret and the CA secret (below), then apply this file.
+#   2. Wait for the Certificate to become Ready, then read the generated HANA
+#      certificate name(s) and put them in the PSE `certificateRefs`:
+#        kubectl get certificate hana-client-ca \
+#          -o jsonpath='{.status.atProvider.certificates[*].name}'
+#   3. Issue a client certificate from the CA, store it as a kubernetes.io/tls
+#      Secret named `hana-operator-cert` in crossplane-system.
+#   4. Switch workload resources to `providerConfigRef: operator`.
+#   5. Set `managementPolicies: [Observe]` (or deletionPolicy: Orphan) on the
+#      resources below that use `bootstrap`, then deactivate DBADMIN in HANA
+#      (ALTER USER DBADMIN DEACTIVATE USER NOW; needs OPERATOR on the DEFAULT user group).
+---
+# Existing DBADMIN credentials (endpoint, port, username, password).
+# kubectl create secret generic hana-bootstrap-secret -n crossplane-system \
+#   --from-literal=endpoint=<host> --from-literal=port=443 \
+#   --from-literal=username=DBADMIN --from-literal=password=<password>
+apiVersion: hana.sap.crossplane.io/v1alpha1
+kind: ProviderConfig
+metadata:
+  name: bootstrap
+spec:
+  credentials:
+    source: Secret
+    connectionSecretRef:
+      name: hana-bootstrap-secret
+      namespace: crossplane-system
+---
+# PEM of the CA that signs the operator client certificate.
+# kubectl create secret generic hana-client-ca -n crossplane-system \
+#   --from-file=ca.crt=./ca.crt
+apiVersion: admin.hana.sap.crossplane.io/v1alpha1
+kind: Certificate
+metadata:
+  name: hana-client-ca
+spec:
+  forProvider:
+    name: hana-client-ca
+    certificateSecretRef:
+      name: hana-client-ca
+      namespace: crossplane-system
+      key: ca.crt
+  providerConfigRef:
+    name: bootstrap
+---
+apiVersion: admin.hana.sap.crossplane.io/v1alpha1
+kind: X509Provider
+metadata:
+  name: operator-x509
+spec:
+  forProvider:
+    name: OPERATOR_X509
+    # Subject DN of the CA above.
+    issuer: CN=hana-client-ca, O=example-org, C=DE
+    matchingRules:
+      - CN=crossplane-hana-operator
+  providerConfigRef:
+    name: bootstrap
+---
+apiVersion: admin.hana.sap.crossplane.io/v1alpha1
+kind: PersonalSecurityEnvironment
+metadata:
+  name: operator-x509-pse
+spec:
+  forProvider:
+    name: OPERATOR_X509_PSE
+    purpose: X509
+    x509ProviderRef:
+      providerRef:
+        name: operator-x509
+    certificateRefs:
+      # Copy the name from the Certificate status (step 2).
+      - name: REPLACE_WITH_GENERATED_CERTIFICATE_NAME
+  providerConfigRef:
+    name: bootstrap
+---
+# Dedicated user group for users the control plane manages. CREATE USER and
+# ALTER USER need OPERATOR on the user group, and DBADMIN lives in DEFAULT.
+# Granting the operator OPERATOR on DEFAULT would also let it (re)activate
+# DBADMIN, so manage workload users in this group instead
+# (User.spec.forProvider.usergroup: CROSSPLANE; the CRD default is DEFAULT).
+apiVersion: admin.hana.sap.crossplane.io/v1alpha1
+kind: Usergroup
+metadata:
+  name: crossplane
+spec:
+  forProvider:
+    usergroupName: CROSSPLANE
+    # Users that are moved into a group get a forced password change at the next login, which locks out password
+    # users. Keep this off so that Crossplane-managed users (passwords from Secrets) can move in (lower-case name).
+    parameters:
+      force_first_password_change: "false"
+  providerConfigRef:
+    name: bootstrap
+---
+apiVersion: admin.hana.sap.crossplane.io/v1alpha1
+kind: Role
+metadata:
+  name: crossplane-operator
+spec:
+  forProvider:
+    roleName: CROSSPLANE_OPERATOR_ROLE # a user and a role cannot share a name in HANA
+    # Privileges per statement, from the SAP HANA Cloud SQL Reference ("Permissions"):
+    #   CREATE USER / ALTER USER   OPERATOR on the user group (USERGROUP OPERATOR below);
+    #                              REFERENCES on the X.509/JWT provider for identity changes
+    #   CREATE X509 PROVIDER      CREATE X509 PROVIDER system privilege
+    #   CREATE PSE                 TRUST ADMIN (+ CERTIFICATE ADMIN for a managed PSE)
+    #   CREATE CERTIFICATE / PUBLIC KEY   CERTIFICATE ADMIN
+    #   CREATE AUDIT POLICY        AUDIT ADMIN
+    #   CREATE ROLE                ROLE ADMIN
+    #   CREATE SCHEMA              CREATE SCHEMA
+    #   CREATE USERGROUP           CREATE USERGROUP
+    # The operator can only re-grant what it holds WITH ADMIN OPTION / WITH GRANT OPTION:
+    # add the privileges your workloads need to delegate, with that suffix.
+    privileges:
+      - CREATE X509 PROVIDER
+      - TRUST ADMIN
+      - CERTIFICATE ADMIN
+      # Without CATALOG READ the operator sees only the privileges it holds itself and the schemas it owns, so it
+      # cannot adopt the objects that bootstrap created (it would try to grant privileges again or create a duplicate schema).
+      - CATALOG READ
+      - AUDIT ADMIN
+      - ROLE ADMIN
+      - CREATE SCHEMA
+      - CREATE USERGROUP
+      - USERGROUP OPERATOR ON USERGROUP CROSSPLANE
+      - REFERENCES ON X509 PROVIDER OPERATOR_X509
+      # ALTER PSE (add/drop certificate) on a PSE with a purpose: REFERENCES on the PSE + ALTER on the provider.
+      - REFERENCES ON PSE OPERATOR_X509_PSE
+      - ALTER ON PSE OPERATOR_X509_PSE
+      - ALTER ON X509 PROVIDER OPERATOR_X509
+  providerConfigRef:
+    name: bootstrap
+---
+apiVersion: admin.hana.sap.crossplane.io/v1alpha1
+kind: User
+metadata:
+  name: crossplane-operator
+spec:
+  # lax: with the default strict policy the operator would try to revoke its own implicit privileges
+  # (CREATE ANY on its own schema, OPERATOR on every user group it creates), which HANA rejects.
+  privilegeManagementPolicy: lax
+  forProvider:
+    username: CROSSPLANE_OPERATOR
+    # Not restricted: a restricted user has no PUBLIC role, so it cannot read the SYS catalog views the
+    # provider queries while observing (verified: "insufficient privilege" on SYS.USERS, SYS.ROLES, ...).
+    restrictedUser: false
+    isPasswordLifetimeCheckEnabled: false
+    enableClientConnect: true
+    authentication:
+      x509Providers:
+        - providerRef:
+            name: operator-x509
+          # Must match the subject of the client certificate.
+          subjectName: CN=crossplane-hana-operator
+    roles:
+      - CROSSPLANE_OPERATOR_ROLE
+  providerConfigRef:
+    name: bootstrap
+---
+# SAP recommends auditing ALTER USER so nobody can quietly reactivate DBADMIN
+# (ALTER USER DBADMIN ACTIVATE USER NOW). Created with the bootstrap ProviderConfig
+# while DBADMIN is still active.
+apiVersion: admin.hana.sap.crossplane.io/v1alpha1
+kind: AuditPolicy
+metadata:
+  name: audit-alter-user
+spec:
+  forProvider:
+    policyName: AUDIT_ALTER_USER
+    auditActions:
+      - ALTER USER
+    auditStatus: ALL
+    auditLevel: CRITICAL
+    enabled: true
+  providerConfigRef:
+    name: bootstrap
+---
+# Requires a provider version with X509 support. Apply once the user above is Ready.
+apiVersion: hana.sap.crossplane.io/v1alpha1
+kind: ProviderConfig
+metadata:
+  name: operator
+spec:
+  credentials:
+    source: X509
+    connectionSecretRef:
+      # endpoint and port. Optional `ca.crt` key: trust anchor for on-premise
+      # HANA with a private CA. Not needed for HANA Cloud.
+      name: hana-connection
+      namespace: crossplane-system
+    x509:
+      clientCertSecretRef:
+        name: hana-operator-cert
+        namespace: crossplane-system

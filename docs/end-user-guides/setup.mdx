@@ -208,6 +208,10 @@ In this chapter we manage our HANA Cloud service using the [Crossplane HANA prov
 
 In the next step, we authenticate our control plane to orchestrate our HANA Cloud service instance.
 
+:::caution Use DBADMIN for testing only
+The example below uses the `DBADMIN` user, which has all privileges. Use it only to try out the provider. For production, create a least-privilege user and retire `DBADMIN`. See [Authentication and bootstrapping](/docs/crossplane-provider-hana/docs/end-user-guides/authentication).
+:::
+
 ```yaml title="examples/provider/config.yaml"
 apiVersion: v1
 kind: Secret
@@ -262,9 +266,10 @@ kubectl apply -f examples/provider/config.yaml
 :::danger Give control plane smart access rights only
 
 In this initial setup, you are providing your control plane ultimate Admin access to your database instance.
-This is not ideal, as there is **no need for your control plane to have system admin access**.
+This is fine for testing, but **not for production**: there is **no need for your control plane to have system admin access**.
 
 **Instead, you want to create a new `User` that only inherits rights it needs - nothing more!**
+[Authentication and bootstrapping](/docs/crossplane-provider-hana/docs/end-user-guides/authentication) shows how to do this and how to retire `DBADMIN`.
 
 :::
 

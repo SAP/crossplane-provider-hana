@@ -1,0 +1,217 @@
+---
+sidebar_position: 1
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+# Authentication and bootstrapping
+
+By default the `ProviderConfig` points at a Secret with a HANA user and password. For a first setup that is `DBADMIN`, which gives your control plane full admin access to the database.
+This guide shows how to move from that to a least-privilege operator user that authenticates with a **JWT** (for example a Kubernetes ServiceAccount token) or a **client certificate (X.509)**, and how to verify TLS against a private CA for on-premise HANA.
+
+:::caution Availability
+The `X509` and `JWT` credential sources are **proposed** (see the [design note](/docs/crossplane-provider-hana/docs/contribution-notes/providerconfig-x509-jwt-auth)). The bootstrap steps up to creating the operator user work with the current provider; the `operator` ProviderConfig needs a provider version that supports the new sources.
+:::
+
+## Overview
+
+You use two `ProviderConfig`s:
+
+| ProviderConfig | Credential | Used for |
+|---|---|---|
+| `bootstrap` | `DBADMIN` + password | Creating the trust objects, operator role and operator user. |
+| `operator` | JWT or X.509 certificate | Everything else. |
+
+Prefer JWT where your cluster has an issuer that HANA can reach, or where you accept a static key import: the token is short-lived, renewed by Kubernetes, and no private key is stored in a Secret. Use X.509 where JWT does not fit, for example for an on-premise HANA that cannot reach the cluster issuer, or a cluster without a usable issuer.
+
+## 1. Create the operator identity with DBADMIN
+
+Apply one of the bundles from [`examples/bootstrap`](https://github.com/SAP/crossplane-provider-hana/tree/main/examples/bootstrap) against your `bootstrap` ProviderConfig:
+
+- `bootstrap-jwt.yaml`: `PublicKey` → `JWTProvider` → `PersonalSecurityEnvironment` (purpose `JWT`), plus the operator `Role` and `User`, and a `DeploymentRuntimeConfig` that projects a ServiceAccount token into the provider pod.
+- `bootstrap-jwt-jwks.yaml`: like `bootstrap-jwt.yaml`, but HANA fetches the signing keys from the JWKS URL of your cluster. It leaves out `PublicKey`, `JWTProvider` and `PersonalSecurityEnvironment`, which you create with SQL first (see [Fetch the JWT signing keys from a JWKS URL](#fetch-the-jwt-signing-keys-from-a-jwks-url-optional)).
+- `bootstrap-x509.yaml`: `Certificate` (your CA) → `X509Provider` → `PersonalSecurityEnvironment`, plus the operator `Role` and `User`.
+
+The operator `User` has password authentication disabled. It is not a restricted user: a restricted user has no `PUBLIC` role and cannot read the catalog views the provider queries. The bundles follow the existing [User](/docs/crossplane-provider-hana/docs/end-user-guides/users) and [Role](/docs/crossplane-provider-hana/docs/end-user-guides/role) guides.
+
+:::note Operator privileges and the user group
+The operator role holds the privileges listed in the SAP HANA Cloud SQL Reference for the statements the provider issues (for example `TRUST ADMIN`, `CERTIFICATE ADMIN`, `AUDIT ADMIN`, `ROLE ADMIN`, and `CREATE X509 PROVIDER` or `CREATE JWT PROVIDER`). Creating and altering users needs `OPERATOR` on the user group, so the bundles create a `CROSSPLANE` user group and give the operator `OPERATOR` on it only. Set `usergroup: CROSSPLANE` on every `User` the control plane manages: the field defaults to `DEFAULT`, and the operator has no `OPERATOR` privilege on `DEFAULT` once the temporary one is dropped (step 4), so it can no longer create, alter or delete users there. A `User` that forgets the field fails with `insufficient privilege` instead of landing in `DEFAULT` unnoticed. For `User` resources that already exist in `DEFAULT`, set the field before you retire `DBADMIN` (see step 4). Users that Crossplane does not manage are not affected by the provider, but nobody can manage them in `DEFAULT` after `DBADMIN` is deactivated, so move the ones you still need to a group you control. The operator can only grant privileges it holds `WITH ADMIN OPTION`, so add the privileges your workloads need to delegate to its role.
+
+The role also holds `CATALOG READ`. Without it the operator only sees the privileges it holds itself and the schemas it owns, so it cannot take over the objects that `bootstrap` created (see step 4). The operator `User` uses `privilegeManagementPolicy: lax`: with the default `strict` policy the operator tries to revoke its own implicit privileges, such as `OPERATOR` on every user group it creates, and HANA rejects that.
+:::
+
+## 2. Create the operator ProviderConfig
+
+<Tabs>
+  <TabItem value="jwt" label="JWT" default>
+
+```yaml
+apiVersion: hana.sap.crossplane.io/v1alpha1
+kind: ProviderConfig
+metadata:
+  name: operator
+spec:
+  credentials:
+    source: JWT
+    connectionSecretRef:
+      name: hana-connection
+      namespace: crossplane-system
+    jwt:
+      tokenConfig:
+        source: Filesystem
+        fs:
+          path: /var/run/secrets/hana/token
+```
+
+The `JWTProvider` in the bundle only accepts tokens whose `aud` claim contains `hana`, which matches the projected token's audience. The token must be mounted into the provider pod (see the `DeploymentRuntimeConfig` in `bootstrap-jwt.yaml`). Pin the provider's ServiceAccount name there: the token's `sub` claim contains it, and HANA maps `sub` to the operator user.
+
+  </TabItem>
+  <TabItem value="x509" label="X.509 certificate">
+
+```yaml
+apiVersion: hana.sap.crossplane.io/v1alpha1
+kind: ProviderConfig
+metadata:
+  name: operator
+spec:
+  credentials:
+    source: X509
+    connectionSecretRef:
+      name: hana-connection
+      namespace: crossplane-system
+    x509:
+      clientCertSecretRef: # kubernetes.io/tls Secret with tls.crt and tls.key
+        name: hana-operator-cert
+        namespace: crossplane-system
+```
+
+A certificate issued by cert-manager (or the Gardener certificate service) works as is. The certificate subject must match the `subjectName` of the operator user's X.509 identity.
+
+  </TabItem>
+</Tabs>
+
+In both cases the connection Secret only needs `endpoint` and `port`. The username is resolved after connecting.
+
+## 3. Custom CA for on-premise HANA
+
+HANA Cloud uses publicly trusted certificates. For an on-premise instance with a private CA, add the PEM of the CA to the connection Secret under the key `ca.crt`. The provider uses it to verify the server certificate. This works with all credential sources, including password.
+
+```sh
+kubectl create secret generic hana-connection -n crossplane-system \
+  --from-literal=endpoint=hana.example.internal \
+  --from-literal=port=39013 \
+  --from-file=ca.crt=./ca.crt
+```
+
+## 4. Switch over and retire DBADMIN
+
+1. Point your workload resources at `providerConfigRef: {name: operator}`.
+2. Resources that were created through `bootstrap` can no longer reconcile once `DBADMIN` is deactivated: they report `Synced=False`. Hand them over to the operator:
+
+   1. Set `deletionPolicy: Orphan` on each of them and delete them. The HANA objects stay.
+   2. Delete the `bootstrap` `ProviderConfig` and its `DBADMIN` Secret.
+   3. Apply the same resources again with `providerConfigRef: {name: operator}`. The provider finds each object by its name (`username`, `roleName`, `schemaName`, ...) and takes it over instead of creating it. Declare the operator's own `User` with `privilegeManagementPolicy: lax` from the start.
+
+   The operator cannot change what `DBADMIN` granted: it can add a privilege to a role it adopted, but it cannot revoke one that `DBADMIN` granted (`insufficient privilege`). Have `DBADMIN` revoke such a privilege before you remove it from the resource, and grant anything you expect to change later from the operator. Create user groups through `bootstrap`, or delete the groups that the operator created before you delete the operator: only a holder of `OPERATOR` on a group can drop it.
+3. Move the `User` resources that Crossplane manages out of `DEFAULT`. Set `usergroup: CROSSPLANE` on each of them while the operator still holds `OPERATOR` on `DEFAULT` (the move needs `OPERATOR` on both groups), so apply it before you drop that privilege in the next step.
+
+   Moving a user to another user group forces a password change at the next login (`SQL Error 414 - user is forced to change password`). This is HANA behaviour: the target group has `force_first_password_change = TRUE`, and the setting applies to every user that is moved into the group. Users that log in with a JWT or a certificate are not affected, but users with a password are locked out until someone resets it. Avoid it by turning the setting off on the target group before the move. The bootstrap bundles already do this for the `CROSSPLANE` group; for any other group, use the `parameters` map of the `Usergroup` resource (use the lower-case parameter name, HANA rejects the upper-case one). With it set, a `User` resource moves by changing `spec.forProvider.usergroup`, and the user can still log in:
+
+   ```yaml
+   apiVersion: admin.hana.sap.crossplane.io/v1alpha1
+   kind: Usergroup
+   metadata:
+     name: crossplane
+   spec:
+     forProvider:
+       usergroupName: CROSSPLANE
+       parameters:
+         force_first_password_change: "false"
+   ```
+
+   The setting also applies to users that are created in the group afterwards, so keep it off only if the passwords of these users come from Secrets, as they do for Crossplane. If a user is already locked out, change the password in the Secret that the `User` references: the provider sets the new password with `NO FORCE_FIRST_PASSWORD_CHANGE`, which clears the flag. The provider does not notice the lockout on its own, the `User` stays `Synced`. Outside Crossplane, an administrator who holds `OPERATOR` on the user's group runs `ALTER USER <name> PASSWORD "<new password>" NO FORCE_FIRST_PASSWORD_CHANGE`. HANA does not let you reuse one of the last five passwords, so the new password has to differ.
+4. Deactivate `DBADMIN`, as SAP recommends for production systems. `DBADMIN` cannot deactivate itself (HANA answers `User is not allowed to alter this for himself`), so another user with the `OPERATOR` privilege on the `DEFAULT` user group has to do it. Give that privilege to the operator only for as long as it takes, then drop the role. Afterwards the operator can no longer create, alter or delete users in `DEFAULT`, which is why step 3 moves the users first. This is verified on SAP HANA Cloud:
+
+   ```sql
+   -- as DBADMIN
+   CREATE ROLE DEFAULT_OPERATOR_TEMP;
+   GRANT USERGROUP OPERATOR ON USERGROUP DEFAULT TO DEFAULT_OPERATOR_TEMP;
+   GRANT DEFAULT_OPERATOR_TEMP TO CROSSPLANE_OPERATOR;
+
+   -- as the operator
+   ALTER USER DBADMIN DEACTIVATE USER NOW;
+   DROP ROLE DEFAULT_OPERATOR_TEMP;   -- the operator holds ROLE ADMIN; it cannot re-create the privilege
+   ```
+
+   While it holds the role the operator can also reactivate `DBADMIN` and reset its password, so keep that window short. After the `DROP ROLE` the operator can do neither. `DBADMIN` cannot be deleted. To verify, check `USER_DEACTIVATED`, `DEACTIVATION_TIME` and `LAST_SUCCESSFUL_CONNECT` for `DBADMIN` in the `USERS` system view. A `User` with `deactivated: true` is planned (see the [design note](/docs/crossplane-provider-hana/docs/contribution-notes/providerconfig-x509-jwt-auth#dbadmin-deactivation)).
+5. Keep the `DBADMIN` password sealed for emergencies. Anyone with `OPERATOR` on the `DEFAULT` user group can reactivate it with `ALTER USER DBADMIN ACTIVATE USER NOW`. Change the password after you reactivate it.
+
+The bundles include an `AuditPolicy` that audits `ALTER USER`, so a reactivation does not go unnoticed (SAP recommends this). `DBADMIN` is in the `DEFAULT` user group, so the operator in the bundles, which holds `OPERATOR` on `CROSSPLANE` only, cannot reactivate it. Do not grant the operator `OPERATOR` on `DEFAULT` unless you accept that.
+
+:::note Existing sessions
+HANA validates the certificate or token (including `exp` and `nbf`) when a connection logs on, so rotating or revoking a credential does not by itself close sessions that are already open. To cut off access, disable or drop the operator user (or its identity) in HANA.
+:::
+
+## Fetch the JWT signing keys from a JWKS URL (optional)
+
+Instead of importing the signing key of your cluster with a `PublicKey`, you can let HANA fetch and refresh the keys from the JWKS URL of the cluster. The PSE then follows key rotations without manual work.
+
+HANA fetches the keys, not your cluster. So the issuer of your tokens must be reachable from the internet and serve its keys at `<issuer_url>/jwks` with a certificate that HANA trusts. This is the case for a certificate from a public CA. You don't need an extra `HTTPS` PSE then.
+
+:::caution Provider support
+The provider cannot create a PSE that is managed by a JWKS URL yet. Create the PSE and the JWT provider with the SQL below as `DBADMIN`, then apply [`bootstrap-jwt-jwks.yaml`](https://github.com/SAP/crossplane-provider-hana/tree/main/examples/bootstrap) instead of `bootstrap-jwt.yaml`. It leaves out `PublicKey`, `JWTProvider` and `PersonalSecurityEnvironment`, and the operator `User` refers to the JWT provider by `name` instead of `providerRef`.
+:::
+
+```sql
+CREATE PSE CLUSTER_JWT_PSE MANAGED BY JWKS URL '<issuer_url>/jwks';
+CREATE JWT PROVIDER CLUSTER_JWT WITH ISSUER '<issuer_url>'
+  CLAIM 'sub' AS EXTERNAL IDENTITY
+  CLAIM 'aud' HAS MEMBER 'hana';
+SET PSE CLUSTER_JWT_PSE PURPOSE JWT FOR PROVIDER CLUSTER_JWT;
+REFRESH PSE CLUSTER_JWT_PSE;
+```
+
+The managed PSE stays empty until its first refresh, and every login fails until then, so do not skip `REFRESH PSE`. To check it, query `SYS.M_MANAGED_PSES`: `LAST_CHECK_STATUS` must be `OK`. HANA refreshes the keys about every 24 hours. After a signing key rotation, run `REFRESH PSE CLUSTER_JWT_PSE` to avoid waiting.
+
+### Example: Gardener
+
+A Gardener shoot signs its tokens with its internal API server URL by default. HANA cannot fetch keys from there. The [managed service account issuer](https://github.com/gardener/gardener/blob/master/docs/usage/security/shoot_serviceaccounts.md#managed-service-account-issuer) of Gardener serves the discovery document and the keys from the Gardener Discovery Server instead. Your Gardener administrator must have deployed it.
+
+1. Annotate the shoot. This cannot be undone, and it is incompatible with `spec.kubernetes.kubeAPIServer.serviceAccountConfig.issuer`.
+
+   ```sh
+   kubectl -n <project_namespace> annotate shoot <shoot_name> \
+     authentication.gardener.cloud/issuer=managed gardener.cloud/operation=reconcile
+   ```
+
+2. After the reconciliation, read the new issuer and check that the keys are public. Both requests must return HTTP `200` without credentials.
+
+   ```sh
+   kubectl -n <project_namespace> get shoot <shoot_name> \
+     -o jsonpath='{.status.advertisedAddresses[?(@.name=="service-account-issuer")].url}{"\n"}'
+   curl -s -o /dev/null -w '%{http_code}\n' <issuer_url>/.well-known/openid-configuration
+   curl -s -o /dev/null -w '%{http_code}\n' <issuer_url>/jwks
+   ```
+
+   The issuer contains the ID of the shoot. If you recreate the shoot, the issuer changes and you have to create a new PSE and JWT provider.
+
+3. Run the SQL above with this issuer.
+4. HANA Cloud only accepts connections from allowed IP addresses. Read the egress addresses of the shoot from the cluster and add all of them to the allowed IP addresses of your instance:
+
+   ```sh
+   kubectl get configmap shoot-info -n kube-system -o jsonpath='{.data.egressCIDRs}{"\n"}'
+   ```
+
+## Enforce certificate or JWT only (optional)
+
+The `ProviderConfig` is cluster scoped, so whoever can create one chooses the credential. To block password-based ProviderConfigs entirely, apply the optional [`ValidatingAdmissionPolicy`](https://github.com/SAP/crossplane-provider-hana/tree/main/examples/admission-policy) after you migrated. It requires Kubernetes 1.30 or later and restricts the authentication method only, not which ServiceAccount or certificate is used.
+
+## Require a user group (optional)
+
+`User.spec.forProvider.usergroup` defaults to `DEFAULT`, where the operator holds no privilege. To turn the late `insufficient privilege` error into an immediate one, apply the optional [`require-user-group.yaml`](https://github.com/SAP/crossplane-provider-hana/blob/main/examples/admission-policy/require-user-group.yaml). It rejects every `User` that is in `DEFAULT`, whether the field is omitted or set to `DEFAULT`, except the operator user itself and `DBADMIN`. Apply it after the existing users have been moved (step 3 of the section on retiring `DBADMIN`): otherwise every update of an existing `User` in `DEFAULT`, including the finalizer updates of Crossplane, is rejected. Change the group name in the file if you do not use `CROSSPLANE`.
+
+## Key rotation
+
+- **Client certificate:** renew the `kubernetes.io/tls` Secret. The provider opens a new connection pool for the new certificate and closes the old one when it is idle.
+- **JWT signing key:** a `PublicKey` is a static, immutable import, but the PSE can hold several keys and HANA picks the right one by the token's `kid`. Create a second `PublicKey` with the new key and add it to the PSE's `publicKeyRefs` **before** the cluster starts signing with it, then remove the old key. If the new key is missing when the cluster switches, JWT login fails. With a PSE that is [managed by a JWKS URL](#fetch-the-jwt-signing-keys-from-a-jwks-url-optional) you don't need to do this.
