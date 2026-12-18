@@ -1,5 +1,8 @@
 # Contributing
 
+> [!TIP]
+> New here? Read the [Contribution Guidelines](https://sap.github.io/crossplane-provider-docs/docs/contribution/contribution-guidelines) first. This file adds only what is specific to this repository.
+
 ## Code of Conduct
 
 All members of the project community must abide by the [SAP Open Source Code of Conduct](https://github.com/SAP/.github/blob/main/CODE_OF_CONDUCT.md).
@@ -18,11 +21,7 @@ We use GitHub to manage reviews of pull requests.
 
 ## Steps to Contribute
 
-Should you wish to work on an issue, please claim it first by commenting on the GitHub issue that you want to work on. This is to prevent duplicated efforts from other contributors on the same issue.
-
-If you have questions about one of the issues, please comment on them, and one of the maintainers will clarify.
-
-Fork `SAP/crossplane-provider-hana` and create a topic branch in your fork. Commit your change, push the branch to your fork and open a pull request against `main` in `SAP/crossplane-provider-hana`.
+Follow the [Contribution Guidelines](https://sap.github.io/crossplane-provider-docs/docs/contribution/contribution-guidelines). They cover claiming an issue, forking, signing your commits and opening a pull request.
 
 ## Contributing Code or Documentation
 

@@ -117,6 +117,8 @@ Join the conversation on Slack: [**#crossplane-provider-sap**](https://crossplan
 
 ## Contributing
 
+Making your first contribution? Read the [Contribution Guidelines](https://sap.github.io/crossplane-provider-docs/docs/contribution/contribution-guidelines).
+
 For more information about how to contribute, the project structure, as well as additional contribution information, see our [Contribution Guidelines](CONTRIBUTING.md).
 
 ## Security / Disclosure
